@@ -23,6 +23,12 @@ struct BenchStats {
     int iters = 0;
 };
 
+// H2D / D2H 拷贝计时（cudaEvent 单独包住拷贝，均值微秒）
+struct CopyStats {
+    double h2d_us = 0.0;
+    double d2h_us = 0.0;
+};
+
 class Executor {
 public:
     Executor(ComputeGraph& graph, const ExecOptions& opt = ExecOptions{});
@@ -42,7 +48,14 @@ public:
 
     // 性能基准：预热 warmup 次后测量 iters 次，cudaEvent 逐次计时，
     // 返回 mean / stddev / P50 / P99 / min（微秒）
+    // 对应 L2 口径：全链路 GPU 计算时间，不含 H2D/D2H。
     BenchStats benchmark(int warmup = 100, int iters = 1000);
+
+    // L3 口径：host 端到端（H2D + 计算 + D2H + 同步），std::chrono 逐次计时；
+    // 同时用 cudaEvent 对 H2D / D2H 拷贝单独计时（均值写入 copy）。
+    // Δ = L3.mean − L2.mean − copy.h2d_us − copy.d2h_us 即主机侧开销聚合。
+    BenchStats benchmark_e2e(const std::vector<dtype>& h_input,
+                             int warmup, int iters, CopyStats* copy);
 
     size_t planned_bytes() const { return planner_.total_bytes(); }
 

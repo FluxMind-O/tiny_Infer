@@ -48,18 +48,17 @@ static std::string join_path(const std::string& base, const std::string& child) 
     return base + "/" + child;
 }
 
-static dtype* load_weight_bin(const std::string& path, size_t n) {
+static std::unique_ptr<DeviceBuffer> load_weight_bin(const std::string& path, size_t n) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Model: cannot open weight file '" + path + "'");
-    dtype* d = nullptr;
-    TINYINFER_CUDA_CHECK(cudaMalloc(&d, n * sizeof(dtype)));
+    auto buf = std::make_unique<DeviceBuffer>(n);
     std::vector<dtype> h(n);
     f.read(reinterpret_cast<char*>(h.data()), (std::streamsize)(n * sizeof(dtype)));
     if ((size_t)f.gcount() != n * sizeof(dtype))
         throw std::runtime_error("Model: weight file size mismatch '" + path + "'");
-    TINYINFER_CUDA_CHECK(cudaMemcpy(d, h.data(), n * sizeof(dtype),
+    TINYINFER_CUDA_CHECK(cudaMemcpy(buf->get(), h.data(), n * sizeof(dtype),
                                     cudaMemcpyHostToDevice));
-    return d;
+    return buf;
 }
 
 Model load_model_json(const std::string& json_path) {
@@ -80,6 +79,15 @@ Model load_model_json(const std::string& json_path) {
                 cfg.params[kv.first] = std::to_string(kv.second->as_int());
             else if (kv.second->type == json::Value::Bool)
                 cfg.params[kv.first] = kv.second->as_bool() ? "true" : "false";
+            else if (kv.second->type == json::Value::Array) {
+                // 字符串数组（如 Add 的 inputs）以逗号拼接进 params
+                std::string joined;
+                for (auto& e : kv.second->arr) {
+                    if (!joined.empty()) joined += ",";
+                    joined += e->as_string();
+                }
+                cfg.params[kv.first] = joined;
+            }
         }
         m.layers.push_back(std::move(cfg));
     }
@@ -111,25 +119,53 @@ void build_graph(Model& model, ComputeGraph& graph,
     auto alloc_by_layer = [&](size_t n, const std::string& key) -> const dtype* {
         auto it = model.weights.find(key);
         if (it != model.weights.end())
-            return it->second;
+            return it->second->get();
         std::string filepath;
         auto wf_it = model.weight_files.find(key);
         if (wf_it != model.weight_files.end())
             filepath = wf_it->second;
         else
             filepath = key;
-        dtype* ptr = load_weight_bin(filepath, n);
-        model.weights[key] = ptr;
+        auto buf = load_weight_bin(filepath, n);
+        const dtype* ptr = buf->get();
+        model.weights[key] = std::move(buf);
         return ptr;
     };
 
     int prev_tid = input_tid;
+    // 命名 tensor 表：层可通过 "name" 暴露输出，后续层用 "input"/"inputs" 引用，
+    // 从而支持残差分支等非线性 DAG（mlp_residual）。
+    std::unordered_map<std::string, int> named;
+
+    auto register_name = [&](const LayerCfg& layer, int tid) {
+        auto nm = layer.params.find("name");
+        if (nm != layer.params.end()) named[nm->second] = tid;
+    };
+    // 解析本层输入：默认接上一层输出；可用 "input" 指定命名 tensor
+    auto resolve_input = [&](const LayerCfg& layer, size_t idx) -> int {
+        auto it = layer.params.find("input");
+        if (it == layer.params.end()) return prev_tid;
+        auto nt = named.find(it->second);
+        if (nt == named.end())
+            throw std::runtime_error("Model: layer " + std::to_string(idx) +
+                                     " references unknown tensor '" + it->second + "'");
+        return nt->second;
+    };
+
     for (size_t layer_idx = 0; layer_idx < model.layers.size(); ++layer_idx) {
         const auto& layer = model.layers[layer_idx];
         const std::string& type = layer.type;
         if (type == "Linear") {
+            int in_tid = resolve_input(layer, layer_idx);
             int in_f = std::stoi(layer.params.at("in_features"));
             int out_f = std::stoi(layer.params.at("out_features"));
+            // 维度一致性校验（友好报错）
+            const auto& in_shape = graph.tensor(in_tid).shape;
+            if (in_shape.size() != 2 || in_shape[1] != in_f)
+                throw std::runtime_error(
+                    "Model: Linear layer " + std::to_string(layer_idx) +
+                    " expects in_features=" + std::to_string(in_f) +
+                    " but input tensor shape mismatches");
             std::string wkey = "layer" + std::to_string(layer_idx) + "_weight";
             std::string bkey = "layer" + std::to_string(layer_idx) + "_bias";
             if (!model.weight_files.count(wkey))
@@ -140,68 +176,82 @@ void build_graph(Model& model, ComputeGraph& graph,
                 : nullptr;
 
             int out_tid = graph.add_tensor({model.input_shape[0], out_f});
-            bool can_fuse = fuse_gemm_relu && (layer_idx + 1 < model.layers.size()) &&
-                            model.layers[layer_idx + 1].type == "ReLU";
+            // 融合条件：下一层是无输入重定向的 ReLU（即确实接在本层之后）
+            bool next_is_plain_relu =
+                (layer_idx + 1 < model.layers.size()) &&
+                model.layers[layer_idx + 1].type == "ReLU" &&
+                !model.layers[layer_idx + 1].params.count("input");
+            bool can_fuse = fuse_gemm_relu && next_is_plain_relu;
+
+            std::unordered_map<std::string, std::string> cfg = {
+                {"in_features", std::to_string(in_f)},
+                {"out_features", std::to_string(out_f)},
+                {"weight", wkey},
+            };
+            if (B) cfg["bias"] = bkey;
+            std::unordered_map<std::string, const dtype*> wmap;
+            wmap[wkey] = W;
+            if (B) wmap[bkey] = B;
 
             if (can_fuse) {
-                std::unordered_map<std::string, std::string> cfg = {
-                    {"in_features", std::to_string(in_f)},
-                    {"out_features", std::to_string(out_f)},
-                    {"weight", wkey},
-                };
-                if (B) cfg["bias"] = bkey;
-                std::unordered_map<std::string, const dtype*> wmap;
-                wmap[wkey] = W;
-                if (B) wmap[bkey] = B;
                 auto op = OpRegistry::instance().create("FusedLinearReLU", cfg, wmap);
-                graph.add_node(std::move(op), "FusedLinearReLU", {prev_tid}, {out_tid});
+                graph.add_node(std::move(op), "FusedLinearReLU", {in_tid}, {out_tid});
                 prev_tid = out_tid;
+                register_name(layer, out_tid);
+                register_name(model.layers[layer_idx + 1], out_tid);  // 被融合的 ReLU
                 ++layer_idx;
                 continue;
-            } else {
-                std::unordered_map<std::string, std::string> cfg = {
-                    {"in_features", std::to_string(in_f)},
-                    {"out_features", std::to_string(out_f)},
-                    {"weight", wkey},
-                };
-                if (B) cfg["bias"] = bkey;
-                std::unordered_map<std::string, const dtype*> wmap;
-                wmap[wkey] = W;
-                if (B) wmap[bkey] = B;
-                const char* linear_type = use_cublas ? "CublasLinear" : "Linear";
-                auto op = OpRegistry::instance().create(linear_type, cfg, wmap);
-                graph.add_node(std::move(op), linear_type, {prev_tid}, {out_tid});
             }
+            const char* linear_type = use_cublas ? "CublasLinear" : "Linear";
+            auto op = OpRegistry::instance().create(linear_type, cfg, wmap);
+            graph.add_node(std::move(op), linear_type, {in_tid}, {out_tid});
             prev_tid = out_tid;
         } else if (type == "ReLU") {
-            int out_tid = graph.add_tensor(graph.tensor(prev_tid).shape);
+            int in_tid = resolve_input(layer, layer_idx);
+            int out_tid = graph.add_tensor(graph.tensor(in_tid).shape);
             std::unordered_map<std::string, const dtype*> empty_wmap;
             auto op = OpRegistry::instance().create("ReLU", {}, empty_wmap);
-            graph.add_node(std::move(op), "ReLU", {prev_tid}, {out_tid});
+            graph.add_node(std::move(op), "ReLU", {in_tid}, {out_tid});
+            prev_tid = out_tid;
+        } else if (type == "Add") {
+            // 残差分支汇合：inputs 为两个命名 tensor（逗号分隔），形状须一致
+            std::string inputs = layer.params.at("inputs");
+            size_t comma = inputs.find(',');
+            if (comma == std::string::npos)
+                throw std::runtime_error("Model: Add layer needs two inputs");
+            std::string n0 = inputs.substr(0, comma);
+            std::string n1 = inputs.substr(comma + 1);
+            if (!named.count(n0) || !named.count(n1))
+                throw std::runtime_error("Model: Add layer references unknown tensor");
+            int t0 = named[n0], t1 = named[n1];
+            if (graph.tensor(t0).shape != graph.tensor(t1).shape)
+                throw std::runtime_error("Model: Add layer input shape mismatch");
+            int out_tid = graph.add_tensor(graph.tensor(t0).shape);
+            std::unordered_map<std::string, const dtype*> empty_wmap;
+            auto op = OpRegistry::instance().create("Add", {}, empty_wmap);
+            graph.add_node(std::move(op), "Add", {t0, t1}, {out_tid});
             prev_tid = out_tid;
         } else if (type == "Softmax") {
-            int out_tid = graph.add_tensor(graph.tensor(prev_tid).shape);
+            int in_tid = resolve_input(layer, layer_idx);
+            int out_tid = graph.add_tensor(graph.tensor(in_tid).shape);
             std::unordered_map<std::string, std::string> cfg;
             if (layer.params.count("dim")) cfg["dim"] = layer.params.at("dim");
             std::unordered_map<std::string, const dtype*> empty_wmap;
             auto op = OpRegistry::instance().create("Softmax", cfg, empty_wmap);
-            graph.add_node(std::move(op), "Softmax", {prev_tid}, {out_tid});
+            graph.add_node(std::move(op), "Softmax", {in_tid}, {out_tid});
             prev_tid = out_tid;
         } else {
             throw std::runtime_error("Model: unsupported layer type '" + type + "'");
         }
+        register_name(layer, prev_tid);
     }
     output_tid = prev_tid;
     graph.tensor(output_tid).fixed = true;
 }
 
 void free_model_weights(Model& model) {
-    for (auto& kv : model.weights) {
-        if (kv.second) {
-            cudaFree((void*)kv.second);
-            kv.second = nullptr;
-        }
-    }
+    // RAII 后权重显存由 DeviceBuffer 析构自动释放；此函数仅清空 map 触发析构，
+    // 保留为兼容接口（既有调用方可继续调用，亦可省略——Model 析构会自动回收）。
     model.weights.clear();
 }
 

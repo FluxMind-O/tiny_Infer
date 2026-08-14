@@ -28,42 +28,44 @@ int ComputeGraph::add_node(std::unique_ptr<Op> op, const std::string& op_type,
 }
 
 std::vector<int> ComputeGraph::topo_order() const {
-    // Kahn 算法：统计每个节点的入度（输入 tensor 被多少个节点消费）
-    std::vector<int> indeg(nodes_.size(), 0);
-    // 输入 tensor 的"生产者" -> 决定边。简化模型：节点按顺序执行，
-    // 边由 tensor 依赖表达；这里入度 = 该节点是否存在输入 tensor 由尚未就绪的节点产生。
-    // 由于我们的图是线性链，直接按下标顺序即为可行拓扑序；
-    // 通用实现：统计每个 tensor 的 producer。
-    std::vector<int> producer(num_tensors(), -1);
-    for (const auto& n : nodes_)
-        for (int t : n.output_tids) producer[t] = n.id;
+    // Kahn 算法（计划任务 4.2 邻接表优化）：
+    // 旧实现对每个输出 tensor 再 O(N) 扫描全部节点找消费方，整体 O(N²·T)；
+    // 现构建 tensor→consumers 邻接表一次，入度统计与松弛都走邻接表，复杂度 O(V+E)。
+    const int nt = num_tensors();
+    const int nn = (int)nodes_.size();
 
+    // 邻接表：tensor tid -> 消费该 tensor 的节点 id 列表
+    std::vector<std::vector<int>> consumers(nt);
+    // producer[tid] = 产生该 tensor 的节点 id（-1 表示外部输入/常量）
+    std::vector<int> producer(nt, -1);
+    for (const auto& n : nodes_) {
+        for (int t : n.output_tids) producer[t] = n.id;
+        for (int t : n.input_tids) consumers[t].push_back(n.id);
+    }
+
+    // 入度 = 节点输入中来自其它节点产出的 tensor 数（外部输入不计入）
+    std::vector<int> indeg(nn, 0);
     for (const auto& n : nodes_)
         for (int t : n.input_tids)
-            if (producer[t] >= 0) indeg[n.id]++;  // 来自其他节点的依赖
+            if (producer[t] >= 0) indeg[n.id]++;
 
     std::queue<int> q;
-    for (int i = 0; i < (int)nodes_.size(); ++i)
+    for (int i = 0; i < nn; ++i)
         if (indeg[i] == 0) q.push(i);
 
     std::vector<int> order;
+    order.reserve(nn);
     while (!q.empty()) {
         int u = q.front(); q.pop();
         order.push_back(u);
+        // 松弛 u 的所有下游消费者：u 产出的每个 tensor 的消费方入度 -1
         for (int t : nodes_[u].output_tids) {
-            // 找到消费 tensor t 的节点，入度-1
-            for (int v = 0; v < (int)nodes_.size(); ++v) {
-                if (v == u) continue;
-                bool consumes = false;
-                for (int it : nodes_[v].input_tids)
-                    if (it == t) { consumes = true; break; }
-                if (consumes) {
-                    if (--indeg[v] == 0) q.push(v);
-                }
+            for (int v : consumers[t]) {
+                if (--indeg[v] == 0) q.push(v);
             }
         }
     }
-    if ((int)order.size() != (int)nodes_.size())
+    if ((int)order.size() != nn)
         throw std::runtime_error("ComputeGraph: cycle detected in DAG");
     return order;
 }

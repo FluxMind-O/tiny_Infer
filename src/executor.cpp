@@ -2,9 +2,27 @@
 #include "tinyinfer/executor.h"
 #include "tinyinfer/common.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace tinyinfer {
+
+// 由采样序列计算统计量（mean / stddev / P50 / P99 / min，微秒）
+static BenchStats stats_from_samples(std::vector<float>& samples) {
+    std::sort(samples.begin(), samples.end());
+    BenchStats s;
+    s.iters = (int)samples.size();
+    s.min_us = samples.front();
+    s.p50_us = samples[(size_t)(s.iters * 0.50)];
+    s.p99_us = samples[std::min((size_t)(s.iters * 0.99), (size_t)(s.iters - 1))];
+    double sum = 0.0;
+    for (float v : samples) sum += v;
+    s.mean_us = sum / s.iters;
+    double sq = 0.0;
+    for (float v : samples) sq += ((double)v - s.mean_us) * ((double)v - s.mean_us);
+    s.stddev_us = std::sqrt(sq / s.iters);
+    return s;
+}
 
 Executor::Executor(ComputeGraph& graph, const ExecOptions& opt)
     : graph_(graph), opt_(opt) {}
@@ -80,7 +98,12 @@ void Executor::run_once_on_stream() {
 void Executor::capture_cuda_graph() {
     // 仅捕获纯计算部分的 Kernel Launch；H2D/D2H 拷贝在 Graph 外部，
     // 通过固定显存地址（dev_input_ / dev_output_）与 Graph 交互。
-    TINYINFER_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+    // 捕获模式选 ThreadLocal（计划 3.3）：
+    //   Global 模式会阻塞同进程其它线程的任何 stream 操作（含 cuBLAS 内部
+    //   workspace 操作），ThreadLocal 仅约束本线程的 stream_，不影响其它线程；
+    //   本引擎为单 stream 单线程执行，两者行为等价，但 ThreadLocal 语义更窄、
+    //   未来若引入多 stream / 多线程扩展不会被全局副作用反噬。
+    TINYINFER_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
     run_once_on_stream();
     TINYINFER_CUDA_CHECK(cudaStreamEndCapture(stream_, &cuda_graph_));
     TINYINFER_CUDA_CHECK(cudaGraphInstantiate(&cuda_graph_exec_, cuda_graph_, NULL, NULL, 0));
@@ -121,20 +144,59 @@ BenchStats Executor::benchmark(int warmup, int iters) {
     }
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
+    return stats_from_samples(samples);
+}
 
-    std::sort(samples.begin(), samples.end());
-    BenchStats s;
-    s.iters = iters;
-    s.min_us = samples.front();
-    s.p50_us = samples[(size_t)(iters * 0.50)];
-    s.p99_us = samples[std::min((size_t)(iters * 0.99), (size_t)(iters - 1))];
-    double sum = 0.0;
-    for (float v : samples) sum += v;
-    s.mean_us = sum / iters;
-    double sq = 0.0;
-    for (float v : samples) sq += ((double)v - s.mean_us) * ((double)v - s.mean_us);
-    s.stddev_us = std::sqrt(sq / iters);
-    return s;
+BenchStats Executor::benchmark_e2e(const std::vector<dtype>& h_input,
+                                   int warmup, int iters, CopyStats* copy) {
+    std::vector<dtype> h_output;
+    // 预热（完整 H2D + 计算 + D2H 链路，不在计时范围内）
+    for (int i = 0; i < warmup; ++i) {
+        set_input(h_input.data(), batch_);
+        run();
+        get_output(h_output);
+    }
+
+    cudaEvent_t ev_start, ev_stop;
+    TINYINFER_CUDA_CHECK(cudaEventCreate(&ev_start));
+    TINYINFER_CUDA_CHECK(cudaEventCreate(&ev_stop));
+
+    std::vector<float> samples(iters);
+    double h2d_total = 0.0, d2h_total = 0.0;
+    for (int i = 0; i < iters; ++i) {
+        // L3：std::chrono 包住 H2D + 计算 + D2H + 同步（run 内含同步）
+        auto t0 = std::chrono::high_resolution_clock::now();
+
+        // H2D 单独计时（cudaMemcpy 走 legacy default stream，与 stream_ 有序，
+        // 故 stop 事件必然排在拷贝完成之后）
+        TINYINFER_CUDA_CHECK(cudaEventRecord(ev_start, stream_));
+        set_input(h_input.data(), batch_);
+        TINYINFER_CUDA_CHECK(cudaEventRecord(ev_stop, stream_));
+        TINYINFER_CUDA_CHECK(cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        TINYINFER_CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        h2d_total += ms * 1000.0;
+
+        run();
+
+        TINYINFER_CUDA_CHECK(cudaEventRecord(ev_start, stream_));
+        get_output(h_output);
+        TINYINFER_CUDA_CHECK(cudaEventRecord(ev_stop, stream_));
+        TINYINFER_CUDA_CHECK(cudaEventSynchronize(ev_stop));
+        TINYINFER_CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        d2h_total += ms * 1000.0;
+
+        auto t1 = std::chrono::high_resolution_clock::now();
+        samples[i] = (float)std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_stop);
+
+    if (copy) {
+        copy->h2d_us = h2d_total / iters;
+        copy->d2h_us = d2h_total / iters;
+    }
+    return stats_from_samples(samples);
 }
 
 }  // namespace tinyinfer

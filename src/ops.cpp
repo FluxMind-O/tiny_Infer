@@ -68,6 +68,16 @@ void BiasAddOp::compute(const std::vector<Tensor*>& inputs,
     kernels::launch_bias_add(inputs[0]->data, b_, outputs[0]->data, M, N, ctx.stream);
 }
 
+void AddOp::compute(const std::vector<Tensor*>& inputs,
+                    const std::vector<Tensor*>& outputs,
+                    ExecContext& ctx) {
+    int n = inputs[0]->num_elements();
+    if (inputs[1]->num_elements() != n)
+        throw std::runtime_error("Add: input shape mismatch");
+    kernels::launch_add(inputs[0]->data, inputs[1]->data, outputs[0]->data,
+                        n, ctx.stream);
+}
+
 void ReLUOp::compute(const std::vector<Tensor*>& inputs,
                      const std::vector<Tensor*>& outputs,
                      ExecContext& ctx) {
@@ -114,6 +124,11 @@ TINYINFER_REGISTER_OP(Linear, [](const std::unordered_map<std::string, std::stri
 TINYINFER_REGISTER_OP(ReLU, [](const std::unordered_map<std::string, std::string>&,
                                const std::unordered_map<std::string, const dtype*>&) {
     return std::unique_ptr<Op>(new ReLUOp());
+});
+
+TINYINFER_REGISTER_OP(Add, [](const std::unordered_map<std::string, std::string>&,
+                              const std::unordered_map<std::string, const dtype*>&) {
+    return std::unique_ptr<Op>(new AddOp());
 });
 
 TINYINFER_REGISTER_OP(Softmax, [](const std::unordered_map<std::string, std::string>& cfg,

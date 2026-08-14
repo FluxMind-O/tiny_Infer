@@ -1,0 +1,71 @@
+{
+  "name": "mlp_residual",
+  "input_shape": [
+    1,
+    1024
+  ],
+  "layers": [
+    {
+      "type": "Linear",
+      "in_features": 1024,
+      "out_features": 512
+    },
+    {
+      "type": "ReLU",
+      "name": "a1"
+    },
+    {
+      "type": "Linear",
+      "in_features": 512,
+      "out_features": 256,
+      "name": "main"
+    },
+    {
+      "type": "Linear",
+      "in_features": 512,
+      "out_features": 256,
+      "name": "res",
+      "input": "a1"
+    },
+    {
+      "type": "Add",
+      "inputs": [
+        "main",
+        "res"
+      ],
+      "name": "s"
+    },
+    {
+      "type": "ReLU"
+    },
+    {
+      "type": "Linear",
+      "in_features": 256,
+      "out_features": 128
+    },
+    {
+      "type": "ReLU"
+    },
+    {
+      "type": "Linear",
+      "in_features": 128,
+      "out_features": 10
+    },
+    {
+      "type": "Softmax",
+      "dim": 1
+    }
+  ],
+  "weights": {
+    "layer0_weight": "weights/mlp_residual/layer0_weight.bin",
+    "layer0_bias": "weights/mlp_residual/layer0_bias.bin",
+    "layer2_weight": "weights/mlp_residual/layer2_weight.bin",
+    "layer2_bias": "weights/mlp_residual/layer2_bias.bin",
+    "layer3_weight": "weights/mlp_residual/layer3_weight.bin",
+    "layer3_bias": "weights/mlp_residual/layer3_bias.bin",
+    "layer6_weight": "weights/mlp_residual/layer6_weight.bin",
+    "layer6_bias": "weights/mlp_residual/layer6_bias.bin",
+    "layer8_weight": "weights/mlp_residual/layer8_weight.bin",
+    "layer8_bias": "weights/mlp_residual/layer8_bias.bin"
+  }
+}

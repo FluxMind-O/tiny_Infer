@@ -57,6 +57,18 @@ private:
     const dtype* b_;
 };
 
+// ---------- elementwise Add: Y = A + B ----------
+// 为 mlp_residual 残差分支引入的最小算子扩展（计划 3.2 边界说明）：
+// 使中间张量生命周期出现分叉，验证静态显存规划器在分支 DAG 上的通用性。
+class AddOp : public Op {
+public:
+    AddOp() = default;
+    const char* type() const override { return "Add"; }
+    void compute(const std::vector<Tensor*>& inputs,
+                 const std::vector<Tensor*>& outputs,
+                 ExecContext& ctx) override;
+};
+
 // ---------- ReLU ----------
 class ReLUOp : public Op {
 public:

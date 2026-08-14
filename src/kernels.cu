@@ -88,6 +88,14 @@ __global__ void fused_gemm_relu_kernel(const dtype* __restrict__ A,
     }
 }
 
+// -------------------- elementwise Add（残差分支用，验证显存规划通用性） --------------------
+__global__ void add_kernel(const dtype* __restrict__ A,
+                           const dtype* __restrict__ B,
+                           dtype* __restrict__ Y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) Y[i] = A[i] + B[i];
+}
+
 // -------------------- BiasAdd --------------------
 __global__ void bias_add_kernel(const dtype* __restrict__ X,
                                 const dtype* __restrict__ B,
@@ -178,6 +186,12 @@ void launch_bias_add(const dtype* X, const dtype* B, dtype* Y, int M, int N,
     int n = M * N;
     int bs = 256;
     bias_add_kernel<<<(n + bs - 1) / bs, bs, 0, s>>>(X, B, Y, M, N);
+}
+
+void launch_add(const dtype* A, const dtype* B, dtype* Y, int n,
+                cudaStream_t s) {
+    int bs = 256;
+    add_kernel<<<(n + bs - 1) / bs, bs, 0, s>>>(A, B, Y, n);
 }
 
 void launch_relu(const dtype* X, dtype* Y, int n, cudaStream_t s) {

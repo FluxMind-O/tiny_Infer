@@ -38,4 +38,48 @@ double get_wall_time_us();
 void print_tensor(const dtype* h_data, int n, const std::string& name,
                   int max_print = 8);
 
+// RAII 包装：管理一块 device 显存的生命周期（cudaMalloc / cudaFree）。
+// 计划 5.1 声称采用 RAII 习惯管理资源；权重与显存生命周期应收进此类，
+// 替代 free_model_weights 等手动调用（架构债回收）。
+// 语义：独占所有权，可移动不可拷贝；get() 对外暴露裸指针供算子使用。
+class DeviceBuffer {
+public:
+    DeviceBuffer() = default;
+    explicit DeviceBuffer(size_t count) { allocate(count); }
+    ~DeviceBuffer() { release(); }
+
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    DeviceBuffer(DeviceBuffer&& o) noexcept : ptr_(o.ptr_), count_(o.count_) {
+        o.ptr_ = nullptr; o.count_ = 0;
+    }
+    DeviceBuffer& operator=(DeviceBuffer&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr_ = o.ptr_; count_ = o.count_;
+            o.ptr_ = nullptr; o.count_ = 0;
+        }
+        return *this;
+    }
+
+    void allocate(size_t count) {
+        release();
+        if (count == 0) return;
+        TINYINFER_CUDA_CHECK(cudaMalloc(&ptr_, count * sizeof(dtype)));
+        count_ = count;
+    }
+    void release() noexcept {
+        if (ptr_) { cudaFree(ptr_); ptr_ = nullptr; }
+        count_ = 0;
+    }
+    dtype* get() { return ptr_; }
+    const dtype* get() const { return ptr_; }
+    size_t size() const { return count_; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+
+private:
+    dtype* ptr_ = nullptr;
+    size_t count_ = 0;
+};
+
 }  // namespace tinyinfer

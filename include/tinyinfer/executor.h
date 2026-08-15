@@ -29,6 +29,25 @@ struct CopyStats {
     double d2h_us = 0.0;
 };
 
+// L1 单算子微基准结果（计划 4.1：单算子 device time / GFLOPS / 带宽达成率）
+struct L1Stats {
+    double mean_us = 0.0;          // 单算子 device time 均值
+    double stddev_us = 0.0;
+    double gflops = 0.0;           // 2·M·K·N / (mean × 1e-6) / 1e9
+    double eff_bandwidth_gbs = 0.0;  // 搬运字节 / (mean × 1e-6) / 1e9
+    double bw_achieved_pct = 0.0;   // eff_bw / theoretical_bw × 100
+    int iters = 0;
+};
+
+// L1 单算子 GEMM 微基准（计划 4.1 / 7.3 L1 行）
+// 对单个 GEMM kernel（手写 tiling 或 cuBLAS SGEMM）独立计时，
+// 计算 GFLOPS 与带宽达成率。搬运字节 ≈ (M·K + K·N + M·N) × sizeof(dtype)。
+// M, K, N 为 GEMM 形状；use_cublas=true 走 cuBLAS，false 走手写 tiling kernel；
+// theoretical_bw_gbs 为 GPU 理论显存带宽（GB/s），用于计算带宽达成率。
+L1Stats benchmark_gemm_l1(int M, int K, int N, bool use_cublas,
+                          double theoretical_bw_gbs,
+                          int warmup = 100, int iters = 1000);
+
 class Executor {
 public:
     Executor(ComputeGraph& graph, const ExecOptions& opt = ExecOptions{});

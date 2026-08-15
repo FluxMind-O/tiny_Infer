@@ -1,6 +1,8 @@
 // 执行引擎：拓扑调度 + 单 Stream 顺序执行 + CUDA Graph 固化
 #include "tinyinfer/executor.h"
 #include "tinyinfer/common.h"
+#include "tinyinfer/kernels_launcher.h"
+#include <cublas_v2.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -197,6 +199,92 @@ BenchStats Executor::benchmark_e2e(const std::vector<dtype>& h_input,
         copy->d2h_us = d2h_total / iters;
     }
     return stats_from_samples(samples);
+}
+
+// L1 单算子 GEMM 微基准（计划 4.1：单算子 device time / GFLOPS / 带宽达成率）
+// 对单个 GEMM kernel 独立计时，计算 GFLOPS 与有效带宽。
+// 搬运字节 ≈ (M·K + K·N + M·N) × sizeof(dtype)（A 读 + W 读 + C 写）。
+L1Stats benchmark_gemm_l1(int M, int K, int N, bool use_cublas,
+                          double theoretical_bw_gbs,
+                          int warmup, int iters) {
+    // 分配 device 内存：A[M,K], W[N,K]（行主序，与引擎权重布局一致）, C[M,N]
+    dtype *dA = nullptr, *dW = nullptr, *dC = nullptr;
+    TINYINFER_CUDA_CHECK(cudaMalloc(&dA, (size_t)M * K * sizeof(dtype)));
+    TINYINFER_CUDA_CHECK(cudaMalloc(&dW, (size_t)K * N * sizeof(dtype)));
+    TINYINFER_CUDA_CHECK(cudaMalloc(&dC, (size_t)M * N * sizeof(dtype)));
+    // 用任意值填充（性能微基准，数值无关；cudaMemset 设非零避免稀疏优化）
+    TINYINFER_CUDA_CHECK(cudaMemset(dA, 0x01, (size_t)M * K * sizeof(dtype)));
+    TINYINFER_CUDA_CHECK(cudaMemset(dW, 0x01, (size_t)K * N * sizeof(dtype)));
+
+    cudaStream_t stream;
+    TINYINFER_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    // cuBLAS 句柄（L1 微基准独立管理，不依赖 ops.cpp 的单例）
+    cublasHandle_t h = nullptr;
+    if (use_cublas) {
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("L1: cublasCreate failed");
+        cublasSetStream(h, stream);
+    }
+
+    // 预热
+    const float alpha = 1.0f, beta = 0.0f;
+    auto launch = [&]() {
+        if (use_cublas) {
+            // 与 CublasLinearOp::compute 相同的调用形式：
+            // C^T = W @ X^T，按 (m=N, n=M, k=K) 调用
+            cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                        dW, K, dA, K, &beta, dC, N);
+        } else {
+            kernels::launch_gemm(dA, dW, nullptr, dC, M, K, N,
+                                 /*apply_relu=*/false, stream);
+        }
+    };
+    for (int i = 0; i < warmup; ++i) {
+        launch();
+    }
+    TINYINFER_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    // 计时：cudaEvent 包单个 kernel
+    cudaEvent_t start, stop;
+    TINYINFER_CUDA_CHECK(cudaEventCreate(&start));
+    TINYINFER_CUDA_CHECK(cudaEventCreate(&stop));
+    std::vector<float> samples(iters);
+    for (int i = 0; i < iters; ++i) {
+        TINYINFER_CUDA_CHECK(cudaEventRecord(start, stream));
+        launch();
+        TINYINFER_CUDA_CHECK(cudaEventRecord(stop, stream));
+        TINYINFER_CUDA_CHECK(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        TINYINFER_CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+        samples[i] = ms * 1000.0f;  // -> 微秒
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+
+    BenchStats s = stats_from_samples(samples);
+
+    // 释放资源
+    if (h) cublasDestroy(h);
+    cudaStreamDestroy(stream);
+    cudaFree(dA);
+    cudaFree(dW);
+    cudaFree(dC);
+
+    // 计算 L1 指标
+    L1Stats l1;
+    l1.mean_us = s.mean_us;
+    l1.stddev_us = s.stddev_us;
+    l1.iters = iters;
+    double flops = 2.0 * M * K * N;
+    double bytes = (double)(M * K + K * N + M * N) * sizeof(dtype);
+    double sec = s.mean_us * 1e-6;
+    l1.gflops = flops / sec / 1e9;
+    l1.eff_bandwidth_gbs = bytes / sec / 1e9;
+    l1.bw_achieved_pct = (theoretical_bw_gbs > 0.0)
+                             ? 100.0 * l1.eff_bandwidth_gbs / theoretical_bw_gbs
+                             : 0.0;
+    return l1;
 }
 
 }  // namespace tinyinfer

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # 生成 TinyInfer benchmark 可视化图（计划任务 4.3 展示项）。
-# 数据来源：./build/tinyinfer_test . 在当前环境（RTX 3060）实测输出。
-# 注意：本环境无 nsys，timeline 图为「基于实测 L2/L3/Δ 聚合数据按 kernel 数
-# 等比例重建的示意图」，非 nsys per-kernel 实抓（计划 4.5：nsys 仅辅助证据）。
+# 数据来源：./build/tinyinfer_test . 在当前环境（RTX 3080 Ti）实测输出。
+# nsys 实抓的 per-kernel timeline 由 tools/nsys_profile.py 单独生成；
+# 本脚本产出的 timeline 图为「基于实测 L2/L3/Δ 聚合数据按 kernel 数等比例重建的
+# 示意图」，非 nsys per-kernel 实抓（计划 4.5：nsys 仅辅助证据）。
 # 重新采集数据后重跑本脚本即可刷新图。
 import matplotlib
 matplotlib.use("Agg")
@@ -13,7 +14,7 @@ import os
 OUT = os.path.join(os.path.dirname(__file__), "..", "docs", "img")
 os.makedirs(OUT, exist_ok=True)
 
-# ===== 实测数据（RTX 3060 / CUDA 11.8 / 驱动 580.76.05，batch=1，mlp_large）=====
+# ===== 实测数据（RTX 3080 Ti / CUDA 11.8 / 驱动 580.76.05，batch=1，mlp_large）=====
 # 来源：./build/tinyinfer_test .  第 3 节（L2）+ 第 5 节（L3/Δ）。
 # 为保证数据自洽，下表 L2 直接采用基准节值；H2D/D2H/Δ 来自第 5 节配套测量。
 L2 = {  # config -> (kernels, mean_us)

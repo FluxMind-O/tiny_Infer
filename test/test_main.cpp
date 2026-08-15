@@ -371,6 +371,45 @@ int main(int argc, char** argv) {
             check(diff > 0.0 || std::fabs(diff) <= sig,
                   "CUDA Graph narrows host overhead Delta (H3 direction)");
         }
+
+        // ============ 6. L1 单算子微基准（计划 4.1 / 7.3，复现 motivation_report 数据） ============
+        // 对单个 GEMM kernel（手写 tiling / cuBLAS）独立计时，输出 device time /
+        // GFLOPS / 有效带宽 / 带宽达成率。复现 docs/motivation_report.md 中
+        // 「skinny GEMM 带宽达成率」一节的数据（M=1,K=1024,N=512）。
+        std::cout << "\n== 6. L1 single-op micro-benchmark (GEMM, cudaEvent) ==\n";
+        {
+            // RTX 3080 Ti 理论显存带宽 912 GB/s（与 motivation_report 一致）
+            const double theoretical_bw = 912.0;
+            // mlp_large 第一层形状：K=1024, N=512；M 取 batch ∈ {1,4,8}
+            const int K = 1024, N = 512;
+            printf("  GPU theoretical bandwidth: %.0f GB/s\n", theoretical_bw);
+            printf("  %-8s %5s %5s %5s %12s %14s %14s %10s\n",
+                   "kernel", "M", "K", "N", "mean(us)", "GFLOPS",
+                   "eff_bw(GB/s)", "bw%");
+            for (int b : batches) {
+                L1Stats tiling = benchmark_gemm_l1(b, K, N, /*use_cublas=*/false,
+                                                    theoretical_bw, 100, 1000);
+                L1Stats cublas = benchmark_gemm_l1(b, K, N, /*use_cublas=*/true,
+                                                   theoretical_bw, 100, 1000);
+                printf("  %-8s %5d %5d %5d %12.2f %14.4f %14.1f %9.1f%%\n",
+                       "tiling", b, K, N, tiling.mean_us, tiling.gflops,
+                       tiling.eff_bandwidth_gbs, tiling.bw_achieved_pct);
+                printf("  %-8s %5d %5d %5d %12.2f %14.4f %14.1f %9.1f%%\n",
+                       "cuBLAS", b, K, N, cublas.mean_us, cublas.gflops,
+                       cublas.eff_bandwidth_gbs, cublas.bw_achieved_pct);
+            }
+            // 验证 L1 数据合理性（非精确断言，因 GPU 时钟有漂移）：
+            // 手写 kernel 应落后于 cuBLAS（motivation_report 归因：并行度不足）
+            L1Stats tiling_m1 = benchmark_gemm_l1(1, K, N, false, theoretical_bw);
+            L1Stats cublas_m1 = benchmark_gemm_l1(1, K, N, true, theoretical_bw);
+            check(tiling_m1.mean_us > cublas_m1.mean_us,
+                  "L1: hand-written tiling slower than cuBLAS at M=1 (expected, see motivation_report)");
+            // 带宽达成率应为正且 < 100%（kernel 未触及理论上限）
+            check(tiling_m1.bw_achieved_pct > 0.0 && tiling_m1.bw_achieved_pct < 100.0,
+                  "L1: tiling bandwidth utilization in (0, 100%)");
+            check(cublas_m1.bw_achieved_pct > 0.0 && cublas_m1.bw_achieved_pct < 100.0,
+                  "L1: cuBLAS bandwidth utilization in (0, 100%)");
+        }
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
         return 1;

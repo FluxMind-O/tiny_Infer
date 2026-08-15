@@ -4,10 +4,12 @@
 静态显存规划生命周期。所有 Mermaid 图在支持 Mermaid 渲染的 Markdown 预览器
 （GitHub / VS Code + Mermaid 插件 / Typora 等）中可直接渲染。
 
-Nsight timeline 截图：本环境未安装 `nsys`，故无法提供 nsys 实抓的 timeline 截图。
-按计划 4.5「nsys 仅作辅助证据」的口径，下面附带「基于实测 L2/L3/Δ 聚合数据按
-kernel 数等比例重建」的示意 timeline 图，明确标注非 nsys 实抓。重新在带 nsys 的
-环境中运行 `nsys profile --stats=true ./build/tinyinfer_test .` 可补抓真实 timeline。
+Nsight timeline 截图：本环境已安装 Nsight Systems，nsys 实抓的 per-kernel
+timeline 已归档为 [img/nsys_timeline.png](img/nsys_timeline.png)
+（`python3 tools/nsys_profile.py .` 生成）。按计划 4.5「nsys 仅作辅助证据」的
+口径，下面同时保留「基于实测 L2/L3/Δ 聚合数据按 kernel 数等比例重建」的示意
+timeline 图，明确标注非 nsys 实抓；nsys timeline 中相邻 kernel 的间隙不等于
+launch 开销，H2 判定不依赖 timeline 图。
 
 ---
 
@@ -142,18 +144,20 @@ gantt
 
 ## 5. Nsight timeline 重建示意图（辅助证据）
 
-本环境无 `nsys`，故以实测 L2/L3/Δ 聚合数据按 kernel 数等比例重建 timeline
-（kernel 段 = L2/N，gap 段 = Δ/(N−1)），明确**非** nsys per-kernel 实抓。
-该图作为 README 与动机报告「Δ 归因」的辅助证据存档；H2/H3 判定**只使用 Δ
-指标**，不依赖本图（计划 4.5）。
+nsys 实抓的 per-kernel timeline 由 `tools/nsys_profile.py` 生成（Config0 /
+Config3 / cuBLAS 三配置对比）。下表后三图为以实测 L2/L3/Δ 聚合数据按 kernel
+数等比例重建的 timeline（kernel 段 = L2/N，gap 段 = Δ/(N−1)），明确**非**
+nsys per-kernel 实抓。这些图作为 README 与动机报告「Δ 归因」的辅助证据存档；
+H2/H3 判定**只使用 Δ 指标**，不依赖这些图（计划 4.5）。
 
 | 图 | 内容 |
 |---|---|
+| [nsys_timeline.png](img/nsys_timeline.png) | **nsys 实抓** per-kernel timeline：Config0 / Config3 / cuBLAS |
 | [timeline_comparison.png](img/timeline_comparison.png) | Config0 / Config3 / cuBLAS 三配置 L3 甘特图：H2D + [kernels + gaps] + D2H |
 | [ablation_l3_breakdown.png](img/ablation_l3_breakdown.png) | 5 配置 L3 端到端分解堆叠图：H2D + L2 + Δ + D2H |
 | [decouple_2x2.png](img/decouple_2x2.png) | 融合×Graph 2×2 解耦柱状图，含交互项注解 |
 
-数据来源：RTX 3060 / CUDA 11.8 / 驱动 580.76.05，`./build/tinyinfer_test .`
+数据来源：RTX 3080 Ti / CUDA 11.8 / 驱动 580.76.05，`./build/tinyinfer_test .`
 实测 batch=1 mlp_large。重新采集数据后运行 `python3 tools/gen_benchmark_plots.py`
 即可刷新图（脚本内嵌最新一次实测值）。
 
@@ -171,9 +175,8 @@ sudo nvidia-smi -lgc <graphics_clock>,<graphics_clock>
 # 3. 重新出图
 python3 tools/gen_benchmark_plots.py
 
-# 4. 若环境有 nsys，补抓真实 timeline
-nsys profile -o /tmp/timeline --stats=true ./build/tinyinfer_test .
-# 把 nsysrep 导出 PNG/SVG 替换 img/ 下的重建图，并在本节顶部改为「nsys 实抓」
+# 4. 补抓 nsys 实抓 per-kernel timeline（输出 docs/img/nsys_timeline.png）
+python3 tools/nsys_profile.py .
 ```
 
 ---
@@ -188,5 +191,6 @@ nsys profile -o /tmp/timeline --stats=true ./build/tinyinfer_test .
 | 执行引擎 + L1/L2/L3 计时 + CUDA Graph | `src/executor.cpp`, `include/tinyinfer/executor.h` |
 | 手写 tiling GEMM + 融合 kernel | `src/kernels.cu` |
 | DeviceBuffer RAII | `include/tinyinfer/common.h` |
-| 统一测试入口（数值 / 显存 / 消融 / 2×2 / L3+Δ） | `test/test_main.cpp` |
+| 统一测试入口（数值 / 显存 / 消融 / 2×2 / L3+Δ / L1 微基准） | `test/test_main.cpp` |
 | 绘图脚本 | `tools/gen_benchmark_plots.py` |
+| nsys profiling + timeline 图 | `tools/nsys_profile.py` |

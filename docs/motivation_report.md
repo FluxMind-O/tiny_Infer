@@ -53,7 +53,10 @@ ORT 侧为 Python wall time（CPU 推理，含其内部全部调度）。两侧�
 
 ### H2：Launch 开销假设（Kernel Launch 占比 ≥ 30%）
 
-本环境未安装 nsys，无法用 timeline 直接统计 ORT 的 Kernel 间隙。改用本引擎的
+本环境已安装 Nsight Systems 2026.4.1，可用 `python3 tools/nsys_profile.py .` 抓取
+per-kernel timeline（输出 `docs/img/nsys_timeline.png`）。nsys timeline 中相邻
+kernel 的间隙不等于 launch 开销（含 CPU 调度 / runtime / driver 等多种成分），
+仅作 Δ 归因辅助证据（计划 4.5），不作为 H2 判定依据。H2 判定改用本引擎的
 消融数据间接验证（mlp_large, batch=1，2×2 解耦，reuse 关闭）：
 
 | fuse \ graph | 关 | 开 |
@@ -70,6 +73,10 @@ ORT 侧为 Python wall time（CPU 推理，含其内部全部调度）。两侧�
 但在 8-kernel 链路中占比约 5~10%，未达到假设的 30%。
 
 ### 附：skinny GEMM 带宽达成率（M=1, K=1024, N=512，单 Linear 微基准）
+
+> 复现方式：`./build/tinyinfer_test .` 第 6 节（L1 single-op micro-benchmark），
+> 调用引擎内 `benchmark_gemm_l1` API 对单 GEMM kernel 独立计时并计算 GFLOPS /
+> 带宽达成率。下表为 RTX 3080 Ti 环境的历史实测代表值，当前环境数据以测试输出为准。
 
 每次 GEMM 实际搬运 ≈ 2.10 MB（权重主导）。RTX 3080 Ti 理论带宽 912 GB/s。
 
